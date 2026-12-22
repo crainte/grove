@@ -16,6 +16,7 @@ fn main() {
     let cli = cli::Cli::parse();
 
     porcelain::set(cli.porcelain);
+    porcelain::set_debug(cli.debug);
 
     // Force colors if stderr is a TTY (colored crate only checks stdout).
     // Porcelain output must stay plain regardless of where it is attached.
