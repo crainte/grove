@@ -251,6 +251,217 @@ pub fn is_branch_merged(repo_root: &Path, branch: &str, into: &str) -> Result<bo
     Ok(merge_result == target_result)
 }
 
+/// Generated lockfiles are regenerated on every merge, so a squash commit
+/// never reproduces the branch's version byte-for-byte. Excluded when
+/// comparing diffs.
+const LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "go.sum",
+    "flake.lock",
+    "mise.lock",
+];
+
+fn lockfile_excludes() -> Vec<String> {
+    let mut v = vec![".".to_string()];
+    v.extend(LOCKFILES.iter().map(|f| format!(":(exclude,glob)**/{}", f)));
+    v
+}
+
+/// Stable patch-id of `git diff <a> <b>` (or of a commit's own diff when `b`
+/// is None, using `a` as the commit), ignoring lockfiles. None when the diff
+/// is empty or git fails.
+fn patch_id(repo_root: &Path, a: &str, b: &str) -> Option<String> {
+    let mut args = vec![
+        "diff".to_string(),
+        "--no-ext-diff".into(),
+        a.into(),
+        b.into(),
+        "--".into(),
+    ];
+    args.extend(lockfile_excludes());
+    let diff = Command::new("git")
+        .args(&args)
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !diff.status.success() || diff.stdout.is_empty() {
+        return None;
+    }
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["patch-id", "--stable"])
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(&diff.stdout).ok()?;
+    let out = child.wait_with_output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// Maximum target commits inspected when looking for a squash commit.
+const SQUASH_SCAN_LIMIT: usize = 500;
+
+/// Find a single commit on `into` (after the merge-base) whose diff equals the
+/// branch's combined diff, i.e. a squash merge. Lockfiles are ignored. This
+/// compares *changes*, not final file contents, so it still works after
+/// `into` has diverged further. Returns the commit sha.
+pub fn find_squash_commit(repo_root: &Path, branch: &str, into: &str) -> Option<String> {
+    let base = git_out(repo_root, &["merge-base", into, branch]);
+    if base.is_empty() || base.starts_with('(') {
+        return None;
+    }
+    let want = patch_id(repo_root, &base, branch)?;
+    let range = format!("{}..{}", base, into);
+    let limit = format!("--max-count={}", SQUASH_SCAN_LIMIT);
+    let log = git_out(
+        repo_root,
+        &["log", "--no-merges", "--format=%H", &limit, &range],
+    );
+    if log.starts_with('(') {
+        return None;
+    }
+    log.lines().find_map(|c| {
+        let parent = format!("{}^", c);
+        (patch_id(repo_root, &parent, c).as_deref() == Some(want.as_str())).then(|| c.to_string())
+    })
+}
+
+fn git_out(repo_root: &Path, args: &[&str]) -> String {
+    match Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+    {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if !err.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            if !o.status.success() {
+                format!("(exit {}) {}", o.status.code().unwrap_or(-1), text)
+            } else {
+                text
+            }
+        }
+        Err(e) => format!("(failed to run git: {})", e),
+    }
+}
+
+/// Human-readable account of why `is_branch_merged(branch, into)` answers
+/// the way it does. Only used for `--debug`; never affects behavior.
+pub fn explain_merged(repo_root: &Path, branch: &str, into: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let sha = |r: &str| git_out(repo_root, &["rev-parse", "--short", r]);
+    let tree = |r: &str| git_out(repo_root, &["rev-parse", &format!("{}^{{tree}}", r)]);
+    out.push(format!(
+        "branch {} = {}, tree {}",
+        branch,
+        sha(branch),
+        tree(branch)
+    ));
+    out.push(format!(
+        "target {} = {}, tree {}",
+        into,
+        sha(into),
+        tree(into)
+    ));
+    out.push(format!(
+        "merge-base: {}",
+        git_out(repo_root, &["merge-base", into, branch])
+    ));
+    out.push(format!(
+        "ahead/behind (target...branch, left=only in target, right=only in branch): {}",
+        git_out(
+            repo_root,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{}...{}", into, branch)
+            ]
+        )
+    ));
+
+    // The actual check: simulate the merge and compare trees.
+    let mt = Command::new("git")
+        .args(["merge-tree", "--write-tree", "--name-only", into, branch])
+        .current_dir(repo_root)
+        .output();
+    match mt {
+        Ok(o) if o.status.success() => {
+            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let target_tree = tree(into);
+            if t == target_tree {
+                out.push("merge-tree: clean, result tree == target tree => MERGED".into());
+            } else {
+                out.push(format!(
+                    "merge-tree: clean, but result tree {} != target tree {} => branch has changes target lacks",
+                    t, target_tree
+                ));
+                out.push(format!(
+                    "files differing (target..merge result):\n{}",
+                    git_out(repo_root, &["diff", "--stat", into, &t])
+                ));
+            }
+        }
+        Ok(o) => {
+            out.push(format!(
+                "merge-tree: exit {} => treated as NOT merged (conflict or error). Output:\n{}{}",
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+            out.push(
+                "note: a squash/rebase merge followed by further target changes to the same files commonly conflicts here even though the work is merged"
+                    .into(),
+            );
+        }
+        Err(e) => out.push(format!("merge-tree failed to run: {}", e)),
+    }
+
+    match find_squash_commit(repo_root, branch, into) {
+        Some(c) => out.push(format!(
+            "squash detection: commit {} on {} has the same diff as {}'s changes since the merge-base (lockfiles ignored) => MERGED",
+            c, into, branch
+        )),
+        None => out.push(format!(
+            "squash detection: no single commit on {} reproduces {}'s combined diff (lockfiles ignored) => not squash-merged",
+            into, branch
+        )),
+    }
+
+    // Informational only: patch-equivalence view (not used by the decision).
+    let cherry = git_out(repo_root, &["cherry", into, branch]);
+    let plus = cherry.lines().filter(|l| l.starts_with('+')).count();
+    let minus = cherry.lines().filter(|l| l.starts_with('-')).count();
+    out.push(format!(
+        "git cherry (informational, not used): {} commit(s) patch-equivalent in target (-), {} not (+)",
+        minus, plus
+    ));
+    out
+}
+
 /// Pull latest changes
 pub fn pull(repo_root: &Path) -> Result<()> {
     let output = Command::new("git")

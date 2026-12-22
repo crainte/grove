@@ -27,6 +27,16 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+static DEBUG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_debug(value: bool) {
+    DEBUG.store(value, Ordering::Relaxed);
+}
+
+pub fn debug_enabled() -> bool {
+    DEBUG.load(Ordering::Relaxed)
+}
+
 /// Placeholder for an absent optional field.
 pub const NONE: &str = "-";
 
@@ -70,6 +80,17 @@ macro_rules! note {
     ($($arg:tt)*) => {
         if !$crate::porcelain::enabled() {
             eprintln!($($arg)*);
+        }
+    };
+}
+
+/// Diagnostic output for `--debug`. Always stderr (never corrupts porcelain
+/// records on stdout), and plain text so it can be pasted elsewhere.
+#[macro_export]
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        if $crate::porcelain::debug_enabled() {
+            eprintln!("[debug] {}", format!($($arg)*));
         }
     };
 }

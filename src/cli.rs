@@ -27,6 +27,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub porcelain: bool,
 
+    /// Explain decisions (e.g. why `clean` keeps a worktree) on stderr
+    #[arg(short = 'd', long, global = true)]
+    pub debug: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -100,6 +104,9 @@ enum Commands {
     Clean {
         #[arg(value_name = "BRANCH")]
         branch: Option<String>,
+        /// Show what would be removed without removing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
 
     /// Finish up: cd to main, pull, clean
@@ -174,7 +181,9 @@ impl Cli {
             Some(Commands::List) => commands::list(),
             Some(Commands::Prune) => commands::prune(),
             Some(Commands::Sync) => commands::sync(),
-            Some(Commands::Clean { branch }) => commands::clean(branch.as_deref()),
+            Some(Commands::Clean { branch, dry_run }) => {
+                commands::clean(branch.as_deref(), *dry_run)
+            }
             Some(Commands::Done) => commands::done(),
             Some(Commands::Pull { paths }) => commands::pull(paths),
             Some(Commands::Push { paths }) => commands::push(paths),

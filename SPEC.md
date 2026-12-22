@@ -60,7 +60,8 @@ grove rm <name>         # Remove worktree and branch
 grove merge [src] [--into tgt] [-m msg] [--rm]  # Merge src into tgt (--no-ff)
 grove list              # Show worktree tree
 grove prune             # git worktree prune, then drop rows whose dir is gone
-grove clean [branch]    # Remove merged worktrees
+grove clean [branch] [-n|--dry-run]  # Remove merged worktrees (dry-run: report only)
+# Global: -d/--debug explains each keep/remove decision on stderr
 grove done              # cd to main, pull, clean
 ```
 
@@ -152,10 +153,11 @@ repo      <root-abspath>  <default-branch>
 wt        <id>  <branch>  <abspath>  <parent-id>  <flags>  <ahead>  <behind>  <cmp-base>
 cd        <abspath>
 created   <id>  <branch>  <abspath>
-removed   <id>  <branch>  <reason>          # explicit | merged:<ref> | stale
+removed   <id>  <branch>  <reason>          # explicit | merged:<ref> | squash:<sha> | stale
 merged    <id>  <branch>  <target>          # id is - if source is not a grove worktree
 orphaned  <id>  <branch>
 skipped   <id>  <branch>  <reason>          # dirty | missing-branch
+would-remove <id> <branch> <reason>          # clean --dry-run only; reason = merged:<target> | squash:<sha>
 imported  <id>  <branch>
 renamed   <id>  <old-branch>  <new-branch>
 pruned
@@ -195,7 +197,7 @@ default branch. Bare counts are ambiguous without it.
 | `go` | `wt`, `cd` — plus `created` if the worktree was new |
 | `go` (no name) | Degrades to `list`; no fzf, no `cd` |
 | `rm` | `removed`, `orphaned`*, `cd` if the cwd was inside it |
-| `clean` | `removed`*, `skipped`*, `cd` if the current worktree went |
+| `clean` | `removed`* (`would-remove`* with `--dry-run`), `skipped`*, `cd` if the current worktree went |
 | `done` | `fetched`, `pulled`, then `clean` records, `cd` |
 | `prune` | `removed`* (reason `stale`), `pruned` |
 | `merge` | `merged`; with `--rm` also `removed`, `orphaned`*, `cd` if the cwd was inside the source |

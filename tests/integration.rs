@@ -3525,3 +3525,150 @@ fn test_clean_warns_on_missing_branch() {
 
     assert!(wt.exists());
 }
+
+#[test]
+fn test_clean_dry_run_removes_nothing() {
+    let dir = setup_git_repo();
+    grove()
+        .args(["add", "feature"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    let wt_path = dir.path().join(".wt/1");
+    fs::write(wt_path.join("feature.txt"), "work").unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-m", "feature commit"]] {
+        StdCommand::new("git")
+            .args(args)
+            .current_dir(&wt_path)
+            .output()
+            .unwrap();
+    }
+    StdCommand::new("git")
+        .args(["merge", "feature"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    grove()
+        .args(["clean", "--dry-run"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Would remove 'feature'"));
+
+    // Nothing touched: worktree dir and branch remain
+    assert!(wt_path.exists());
+    let branches = StdCommand::new("git")
+        .args(["branch", "--list", "feature"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&branches.stdout).contains("feature"));
+
+    // Porcelain reports the would-be removal distinctly
+    grove()
+        .args(["--porcelain", "clean", "-n"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("would-remove\t1\tfeature"));
+    assert!(wt_path.exists());
+}
+
+// --- squash-merge detection when the target has since diverged ---------------
+
+fn sh_git(dir: &std::path::Path, args: &[&str]) {
+    let out = StdCommand::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// main gets `base.txt` (10 lines); `feature` edits line 2 (+ optional extras).
+/// Returns the worktree path.
+fn squash_setup(
+    dir: &TempDir,
+    lock_on_branch: &str,
+    extra_branch_file: bool,
+) -> std::path::PathBuf {
+    let body = |l2: &str, l9: &str| {
+        (1..=10)
+            .map(|i| match i {
+                2 => l2.to_string(),
+                9 => l9.to_string(),
+                _ => format!("line {}", i),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    fs::write(dir.path().join("base.txt"), body("line 2", "line 9")).unwrap();
+    fs::write(dir.path().join("Cargo.lock"), "lock v1\n").unwrap();
+    sh_git(dir.path(), &["add", "."]);
+    sh_git(dir.path(), &["commit", "-m", "base"]);
+
+    grove()
+        .args(["add", "feature"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    let wt = dir.path().join(".wt/1");
+    fs::write(wt.join("base.txt"), body("feature edit", "line 9")).unwrap();
+    fs::write(wt.join("Cargo.lock"), lock_on_branch).unwrap();
+    if extra_branch_file {
+        fs::write(wt.join("unmerged.txt"), "never landed\n").unwrap();
+    }
+    sh_git(&wt, &["add", "."]);
+    sh_git(&wt, &["commit", "-m", "feature"]);
+
+    // Squash onto main with the plain feature edit (lockfile regenerated differently)
+    fs::write(dir.path().join("base.txt"), body("feature edit", "line 9")).unwrap();
+    fs::write(dir.path().join("Cargo.lock"), "lock regenerated on main\n").unwrap();
+    sh_git(dir.path(), &["add", "."]);
+    sh_git(dir.path(), &["commit", "-m", "feat: feature (#1)"]);
+
+    // Main diverges on the same file near the same lines => merge-tree conflicts
+    fs::write(
+        dir.path().join("base.txt"),
+        body("main re-edit", "main edit"),
+    )
+    .unwrap();
+    sh_git(dir.path(), &["add", "."]);
+    sh_git(dir.path(), &["commit", "-m", "later change"]);
+    wt
+}
+
+#[test]
+fn test_clean_detects_squash_after_target_diverged() {
+    let dir = setup_git_repo();
+    let wt = squash_setup(&dir, "lock from branch\n", false);
+
+    grove()
+        .args(["clean"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Removing 'feature'"));
+    assert!(!wt.exists());
+}
+
+#[test]
+fn test_clean_keeps_branch_with_content_missing_from_squash() {
+    let dir = setup_git_repo();
+    let wt = squash_setup(&dir, "lock from branch\n", true);
+
+    grove()
+        .args(["clean"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Removing").not());
+    assert!(wt.exists());
+}

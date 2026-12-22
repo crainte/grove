@@ -3,6 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, HookContext, run_hooks};
+use crate::debug;
 use crate::git;
 use crate::meta::Meta;
 use crate::note;
@@ -1136,7 +1137,7 @@ pub fn sync() -> Result<()> {
 }
 
 /// Remove merged worktrees
-pub fn clean(target_branch: Option<&str>) -> Result<()> {
+pub fn clean(target_branch: Option<&str>, dry_run: bool) -> Result<()> {
     use colored::Colorize;
 
     let repo_root = git::find_repo_root()?;
@@ -1158,11 +1159,18 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
     let current_id = current_worktree_id(&repo_root)?;
     let mut removed_current = false;
 
+    debug!("repo: {}", repo_root.display());
+    debug!(
+        "default branch: {}; clean target: {} (explicit arg: {:?})",
+        main_branch, target, target_branch
+    );
+
     // Find all worktrees merged into target
     let mut removed = 0;
     let mut skipped = 0;
 
     for (id, info) in meta.all()? {
+        debug!("--- worktree {} (branch '{}')", id, info.branch);
         // A missing branch would make the merge check fail; say so rather
         // than silently treating it as unmerged.
         if !git::branch_exists(&repo_root, &info.branch).unwrap_or(false) {
@@ -1174,6 +1182,7 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
                 )
                 .yellow()
             );
+            debug!("SKIP: branch '{}' does not exist in git", info.branch);
             porcelain::record(&["skipped", &id, &info.branch, "missing-branch"]);
             skipped += 1;
             continue;
@@ -1187,8 +1196,46 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
             })
             .unwrap_or_else(|| target.to_string());
 
+        if porcelain::debug_enabled() {
+            let upstream = git::upstream_branch(&repo_root, &info.branch);
+            debug!("upstream: {:?}", upstream);
+            if check_against == target {
+                debug!("checking against clean target '{}'", check_against);
+            } else {
+                debug!(
+                    "checking against upstream '{}' instead of target '{}' (upstream differs from branch name)",
+                    check_against, target
+                );
+            }
+        }
+
         // Check if branch is merged
-        if git::is_branch_merged(&repo_root, &info.branch, &check_against)? {
+        let mut merge_reason = format!("merged:{}", check_against);
+        let mut is_merged = git::is_branch_merged(&repo_root, &info.branch, &check_against)?;
+        if !is_merged
+            && let Some(commit) = git::find_squash_commit(&repo_root, &info.branch, &check_against)
+        {
+            // Tree comparison conflicts once the target diverges; the squash
+            // commit's diff still matches the branch's.
+            is_merged = true;
+            merge_reason = format!("squash:{}", &commit[..commit.len().min(12)]);
+        }
+        if porcelain::debug_enabled() {
+            debug!("is_branch_merged = {}", is_merged);
+            for line in git::explain_merged(&repo_root, &info.branch, &check_against) {
+                debug!("  {}", line);
+            }
+            if !is_merged {
+                debug!("KEEP: not merged into '{}' (see above)", check_against);
+                if check_against != target {
+                    debug!(
+                        "hint: result is relative to upstream '{}', not '{}'; check `git config branch.{}.merge`",
+                        check_against, target, info.branch
+                    );
+                }
+            }
+        }
+        if is_merged {
             let wt_path = meta.worktree_path(&id);
 
             // Check for uncommitted changes
@@ -1198,8 +1245,28 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
                     "{}",
                     format!("⚠ Skipping '{}': has uncommitted changes", info.branch).yellow()
                 );
+                debug!(
+                    "SKIP: merged but dirty (modified={}, untracked={}) at {}",
+                    modified,
+                    untracked,
+                    wt_path.display()
+                );
                 porcelain::record(&["skipped", &id, &info.branch, "dirty"]);
                 skipped += 1;
+                continue;
+            }
+
+            if dry_run {
+                note!(
+                    "{}",
+                    format!(
+                        "• Would remove '{}' (merged into {})",
+                        info.branch, check_against
+                    )
+                    .green()
+                );
+                porcelain::record(&["would-remove", &id, &info.branch, &merge_reason]);
+                removed += 1;
                 continue;
             }
 
@@ -1229,12 +1296,7 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
             // but git -d doesn't recognize squash merges as merged
             git::branch_delete(&repo_root, &info.branch, true)?;
             meta.remove(&id)?;
-            porcelain::record(&[
-                "removed",
-                &id,
-                &info.branch,
-                &format!("merged:{}", check_against),
-            ]);
+            porcelain::record(&["removed", &id, &info.branch, &merge_reason]);
             removed += 1;
         }
     }
@@ -1245,7 +1307,8 @@ pub fn clean(target_branch: Option<&str>) -> Result<()> {
         note!(
             "{}",
             format!(
-                "✓ Cleaned {} worktree(s){}",
+                "✓ {} {} worktree(s){}",
+                if dry_run { "Would clean" } else { "Cleaned" },
                 removed,
                 if skipped > 0 {
                     format!(", skipped {}", skipped)
@@ -1286,7 +1349,7 @@ pub fn done() -> Result<()> {
 
     // Clean merged worktrees
     note!("{}", "⟳ Cleaning merged worktrees...".cyan());
-    clean(None)?;
+    clean(None, false)?;
 
     // cd to main
     shell::output_cd(&repo_root);
